@@ -5,6 +5,7 @@ import os
 import ipaddress
 import hashlib
 import json
+from datetime import datetime
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 import openpyxl
@@ -21,16 +22,18 @@ PENDING_FILE = os.path.join(os.path.dirname(__file__), '.pending_records.json')
 _known_files = {}
 _known_records = set()
 _pending_records = []  # Records waiting for confirmation
+_statuses = {}  # Maps filenames to status strings
 
 def load_state():
     """Load known files and records state from disk."""
-    global _known_files, _known_records, _pending_records
+    global _known_files, _known_records, _pending_records, _statuses
     try:
         if os.path.exists(STATE_FILE):
             with open(STATE_FILE, 'r') as f:
                 state = json.load(f)
                 _known_files = state.get('files', {})
                 _known_records = set(state.get('records', []))
+                _statuses = state.get('statuses', {})
         
         # Load pending records
         if os.path.exists(PENDING_FILE):
@@ -41,13 +44,15 @@ def load_state():
         _known_files = {}
         _known_records = set()
         _pending_records = []
+        _statuses = {}
 
 def save_state():
     """Save known files and records state to disk."""
     try:
         state = {
             'files': _known_files,
-            'records': list(_known_records)
+            'records': list(_known_records),
+            'statuses': _statuses
         }
         with open(STATE_FILE, 'w') as f:
             json.dump(state, f, indent=2)
@@ -662,6 +667,120 @@ def export_records():
     
     return response
 
+@app.route('/api/upload', methods=['POST'])
+def upload_file():
+    """Upload a new firewall request Excel file."""
+    import shutil
+    from werkzeug.utils import secure_filename
+    
+    # Check if file is present in request
+    if 'file' not in request.files:
+        return jsonify({'success': False, 'error': 'No file provided'}), 400
+    
+    file = request.files['file']
+    
+    if file.filename == '':
+        return jsonify({'success': False, 'error': 'No file selected'}), 400
+    
+    # Validate file type
+    if not file.filename.endswith('.xlsx'):
+        return jsonify({'success': False, 'error': 'Only .xlsx files are allowed'}), 400
+    
+    # Validate filename format (SR*-FSR_form.xlsx)
+    if not ('SR' in file.filename and '-FSR_form.xlsx' in file.filename):
+        return jsonify({'success': False, 'error': 'Filename must match pattern: SR*-FSR_form.xlsx'}), 400
+    
+    # Secure the filename
+    filename = secure_filename(file.filename)
+    
+    # Ensure sample_requests directory exists
+    os.makedirs(SAMPLE_REQUESTS_DIR, exist_ok=True)
+    
+    # Save the file
+    filepath = os.path.join(SAMPLE_REQUESTS_DIR, filename)
+    
+    # Check if file already exists
+    if os.path.exists(filepath):
+        return jsonify({
+            'success': False, 
+            'error': 'File already exists',
+            'filename': filename
+        }), 409
+    
+    try:
+        file.save(filepath)
+        
+        # Parse the file to get record count
+        records = parse_excel_file(filepath)
+        
+        # Auto-refresh to detect new records
+        refresh_response = refresh_data()
+        refresh_data_response = refresh_response.get_json()
+        
+        return jsonify({
+            'success': True,
+            'filename': filename,
+            'filepath': filepath,
+            'record_count': len(records),
+            'size': os.path.getsize(filepath),
+            'new_records_count': refresh_data_response.get('new_records_count', 0)
+        })
+    except Exception as e:
+        # Clean up if save failed
+        if os.path.exists(filepath):
+            os.remove(filepath)
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/files/<filename>', methods=['DELETE'])
+def delete_file(filename):
+    """Delete a firewall request file."""
+    import os
+    
+    # Secure the filename
+    filename = secure_filename(filename)
+    filepath = os.path.join(SAMPLE_REQUESTS_DIR, filename)
+    
+    # Check if file exists
+    if not os.path.exists(filepath):
+        return jsonify({'success': False, 'error': 'File not found'}), 404
+    
+    try:
+        # Remove file records from known records
+        files_response = get_files()
+        files_data = files_response.get_json()
+        
+        records_to_remove = []
+        for file_info in files_data['files']:
+            if file_info['filename'] == filename:
+                records = parse_excel_file(file_info['filepath'])
+                for record in records:
+                    record['filename'] = filename
+                    record_hash = get_record_hash(record)
+                    if record_hash in _known_records:
+                        records_to_remove.append(record_hash)
+        
+        # Remove records from known records
+        for record_hash in records_to_remove:
+            _known_records.discard(record_hash)
+        
+        # Delete the file
+        os.remove(filepath)
+        
+        # Update known files
+        if filename in _known_files:
+            del _known_files[filename]
+        
+        # Save state
+        save_state()
+        
+        return jsonify({
+            'success': True,
+            'filename': filename,
+            'records_removed': len(records_to_remove)
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 @app.route('/api/duplicates', methods=['GET'])
 def get_duplicates():
     """Find duplicate rules in confirmed and pending records."""
@@ -700,6 +819,147 @@ def get_duplicates():
         'affected_records': len(duplicate_map),
         'duplicates': duplicate_map
     })
+
+
+@app.route('/submissions')
+def submissions_page():
+    """Serve the submissions page."""
+    return send_from_directory('static', 'submissions.html')
+
+
+@app.route('/api/submissions', methods=['GET'])
+def get_submissions():
+    """List all uploaded SR files with metadata."""
+    try:
+        submissions = []
+        
+        if not os.path.exists(SAMPLE_REQUESTS_DIR):
+            return jsonify({'submissions': [], 'count': 0, 'error': 'Sample requests directory not found'})
+        
+        for filename in os.listdir(SAMPLE_REQUESTS_DIR):
+            if filename.endswith('.xlsx') and filename.startswith('SR') and '-FSR_form.xlsx' in filename:
+                filepath = os.path.join(SAMPLE_REQUESTS_DIR, filename)
+                
+                # Extract SR number from filename (e.g., SR11223344-FSR_form.xlsx -> SR11223344)
+                sr_number = filename.split('-')[0] if '-' in filename else filename.replace('.xlsx', '')
+                
+                # Get file metadata
+                size_bytes = os.path.getsize(filepath)
+                mtime = os.path.getmtime(filepath)
+                upload_time = datetime.fromtimestamp(mtime).isoformat()
+                
+                # Parse file to count records
+                records = parse_excel_file(filepath)
+                record_count = len(records)
+                
+                # Get status from state (default to 'submitted')
+                status = _statuses.get(filename, 'submitted')
+                
+                submissions.append({
+                    'filename': filename,
+                    'filepath': f'sample_requests/{filename}',
+                    'sr_number': sr_number,
+                    'size_bytes': size_bytes,
+                    'record_count': record_count,
+                    'upload_time': upload_time,
+                    'status': status
+                })
+        
+        # Sort by modification time (newest first)
+        submissions.sort(key=lambda x: x['upload_time'], reverse=True)
+        
+        return jsonify({
+            'submissions': submissions,
+            'count': len(submissions)
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/submissions/<filename>/details', methods=['GET'])
+def get_submission_details(filename):
+    """Get parsed rules for a specific file."""
+    try:
+        # Validate filename
+        if not filename.endswith('.xlsx') or not filename.startswith('SR') or '-FSR_form.xlsx' not in filename:
+            return jsonify({'error': 'Invalid filename format'}), 400
+        
+        filepath = os.path.join(SAMPLE_REQUESTS_DIR, filename)
+        
+        # Check if file exists
+        if not os.path.exists(filepath):
+            return jsonify({'error': 'File not found'}), 404
+        
+        # Extract SR number from filename
+        sr_number = filename.split('-')[0] if '-' in filename else filename.replace('.xlsx', '')
+        
+        # Parse the Excel file
+        records = parse_excel_file(filepath)
+        
+        # Add filename to each record
+        for record in records:
+            record['filename'] = filename
+        
+        return jsonify({
+            'filename': filename,
+            'sr_number': sr_number,
+            'records': records,
+            'record_count': len(records)
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/submissions/<filename>/status', methods=['GET'])
+def get_submission_status(filename):
+    """Get the status of a specific submission."""
+    try:
+        # Validate filename
+        if not filename.endswith('.xlsx') or not filename.startswith('SR') or '-FSR_form.xlsx' not in filename:
+            return jsonify({'error': 'Invalid filename format'}), 400
+        
+        status = _statuses.get(filename, 'submitted')
+        return jsonify({'filename': filename, 'status': status})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/submissions/<filename>/status', methods=['PUT'])
+def update_submission_status(filename):
+    """Update the status of a specific submission."""
+    global _statuses
+    
+    try:
+        # Validate filename
+        if not filename.endswith('.xlsx') or not filename.startswith('SR') or '-FSR_form.xlsx' not in filename:
+            return jsonify({'error': 'Invalid filename format'}), 400
+        
+        # Validate the file exists
+        filepath = os.path.join(SAMPLE_REQUESTS_DIR, filename)
+        if not os.path.exists(filepath):
+            return jsonify({'error': 'File not found'}), 404
+        
+        data = request.get_json()
+        if not data or 'status' not in data:
+            return jsonify({'error': 'Status is required'}), 400
+        
+        new_status = data.get('status', '').lower()
+        
+        valid_statuses = ['submitted', 'implementing', 'validating', 'completed']
+        if new_status not in valid_statuses:
+            return jsonify({'error': f'Invalid status. Must be one of: {valid_statuses}'}), 400
+        
+        _statuses[filename] = new_status
+        save_state()
+        
+        return jsonify({
+            'filename': filename,
+            'status': new_status,
+            'message': 'Status updated'
+        })
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
 
 if __name__ == '__main__':
     import sys

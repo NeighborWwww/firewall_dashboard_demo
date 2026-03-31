@@ -563,9 +563,62 @@
         .has-warning {
             background: #fff8e1 !important;
         }
+
+        .main-nav {
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            padding: 0 20px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+            position: sticky;
+            top: 0;
+            z-index: 1000;
+        }
+        .nav-container {
+            max-width: 1400px;
+            margin: 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            height: 50px;
+        }
+        .nav-brand {
+            color: #fff;
+            font-size: 1.1em;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+        }
+        .nav-links {
+            display: flex;
+            gap: 5px;
+        }
+        .nav-link {
+            color: rgba(255,255,255,0.7);
+            text-decoration: none;
+            padding: 8px 18px;
+            border-radius: 6px;
+            font-size: 0.9em;
+            font-weight: 500;
+            transition: all 0.2s ease;
+        }
+        .nav-link:hover {
+            color: #fff;
+            background: rgba(255,255,255,0.1);
+        }
+        .nav-link.active {
+            color: #fff;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
     </style>
 </head>
 <body>
+    <nav class="main-nav">
+        <div class="nav-container">
+            <div class="nav-brand">Firewall Manager</div>
+            <div class="nav-links">
+                <a href="/" class="nav-link active">Dashboard</a>
+                <a href="/submissions" class="nav-link">Submissions</a>
+            </div>
+        </div>
+    </nav>
     <header>
         <div class="container">
             <h1>🔥 Firewall Request Dashboard</h1>
@@ -604,6 +657,21 @@
                 <span class="last-refresh" id="lastRefresh">Last refresh: Never</span>
             </div>
             <div id="refreshStatus"></div>
+        </div>
+
+        <!-- Upload Section -->
+        <div class="search-section" style="margin-bottom: 20px;">
+            <h3 style="margin-bottom: 15px; color: #2c3e50;">Upload FSR File</h3>
+            <div style="display: flex; gap: 15px; align-items: center; flex-wrap: wrap;">
+                <input type="file" id="fileUpload" accept=".xlsx" style="flex-grow: 1;" />
+                <button class="btn btn-primary" onclick="uploadFile()" id="uploadBtn">
+                    <span>📤</span> Upload File
+                </button>
+                <div id="uploadStatus" style="color: #7f8c8d; font-size: 14px;"></div>
+            </div>
+            <p style="color: #7f8c8d; font-size: 13px; margin-top: 10px;">
+                Accepted format: SR*-FSR_form.xlsx (e.g., SR12345678-FSR_form.xlsx)
+            </p>
         </div>
 
         <!-- Duplicate Warning Section -->
@@ -728,6 +796,25 @@
             </div>
         </div>
 
+        <!-- File Management Section -->
+        <div class="search-section" id="fileManagementSection" style="display: none; margin-top: 20px;">
+            <h3 style="margin-bottom: 15px; color: #2c3e50;">Uploaded Files</h3>
+            <div class="new-rules-table-container" style="max-height: 300px;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Filename</th>
+                            <th>Size</th>
+                            <th>Records</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="filesListBody">
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
         <!-- Results Info -->
         <div class="results-info" id="resultsInfo" style="display: none;">
             <span id="resultsCount"></span>
@@ -814,6 +901,7 @@
             loadAllRecords();
             checkPendingRecords();
             checkDuplicates();
+            loadFilesList(); // Load uploaded files list
             
             // Add event listeners for pagination buttons
             const prevBtn = document.getElementById('prevBtn');
@@ -864,6 +952,67 @@
                 }
             } catch (error) {
                 console.error('Error checking pending records:', error);
+            }
+        }
+
+        async function loadFilesList() {
+            try {
+                const response = await fetch(`${API_BASE}/api/files`);
+                const data = await response.json();
+                
+                const tbody = document.getElementById('filesListBody');
+                const section = document.getElementById('fileManagementSection');
+                
+                if (!data.files || data.files.length === 0) {
+                    section.style.display = 'none';
+                    return;
+                }
+                
+                section.style.display = 'block';
+                
+                tbody.innerHTML = data.files.map(file => `
+                    <tr>
+                        <td class="filename-cell">${file.filename}</td>
+                        <td>${(file.size / 1024).toFixed(1)} KB</td>
+                        <td>${file.record_count} records</td>
+                        <td>
+                            <button class="btn btn-reject" style="padding: 6px 12px; font-size: 12px;" 
+                                    onclick="deleteFile('${file.filename}')">
+                                ✗ Delete
+                            </button>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (error) {
+                console.error('Error loading files list:', error);
+            }
+        }
+
+        async function deleteFile(filename) {
+            if (!confirm(`Are you sure you want to delete ${filename}? This will remove all records from this file from the confirmed dataset.`)) {
+                return;
+            }
+            
+            try {
+                const response = await fetch(`${API_BASE}/api/files/${encodeURIComponent(filename)}`, {
+                    method: 'DELETE'
+                });
+                
+                const data = await response.json();
+                
+                if (response.ok && data.success) {
+                    // Reload stats and records
+                    await loadStats();
+                    await loadAllRecords();
+                    await loadFilesList();
+                    
+                    alert(`✓ Deleted ${filename}\nRemoved ${data.records_removed} records`);
+                } else {
+                    alert(`✗ Failed to delete file: ${data.error || 'Unknown error'}`);
+                }
+            } catch (error) {
+                console.error('Error deleting file:', error);
+                alert('Failed to delete file. Please try again.');
             }
         }
 
@@ -1180,6 +1329,9 @@
                     await loadStats();
                     await loadAllRecords();
                     
+                    // Reload files list
+                    await loadFilesList();
+                    
                     // Check for duplicates
                     await checkDuplicates();
                     
@@ -1217,6 +1369,82 @@
                 return `${mins} minute${mins > 1 ? 's' : ''} ago`;
             } else {
                 return date.toLocaleTimeString();
+            }
+        }
+
+        async function uploadFile() {
+            const fileInput = document.getElementById('fileUpload');
+            const uploadBtn = document.getElementById('uploadBtn');
+            const uploadStatus = document.getElementById('uploadStatus');
+            
+            // Check if file is selected
+            if (!fileInput.files || !fileInput.files.length) {
+                uploadStatus.innerHTML = '<span style="color: #e74c3c;">Please select a file first</span>';
+                return;
+            }
+            
+            const file = fileInput.files[0];
+            
+            // Validate filename format
+            if (!file.name.includes('SR') || !file.name.includes('-FSR_form.xlsx')) {
+                uploadStatus.innerHTML = '<span style="color: #e74c3c;">Invalid filename. Must be SR*-FSR_form.xlsx</span>';
+                return;
+            }
+            
+            // Create FormData
+            const formData = new FormData();
+            formData.append('file', file);
+            
+            // Show uploading state
+            uploadBtn.disabled = true;
+            uploadBtn.style.opacity = '0.7';
+            uploadStatus.innerHTML = '<span style="color: #3498db;">Uploading...</span>';
+            
+            try {
+                const response = await fetch(`${API_BASE}/api/upload`, {
+                    method: 'POST',
+                    body: formData
+                });
+                
+                const data = await response.json();
+                
+                if (response.ok && data.success) {
+                    uploadStatus.innerHTML = `<span style="color: #27ae60;">✓ Uploaded ${data.filename} (${data.record_count} records)</span>`;
+                    
+                    // Clear file input
+                    fileInput.value = '';
+                    
+                    // Reload stats and records
+                    await loadStats();
+                    await loadAllRecords();
+                    
+                    // Check for pending records
+                    await checkPendingRecords();
+                    
+                    // Check for duplicates
+                    await checkDuplicates();
+                    
+                    // Show success message with new records info
+                    if (data.new_records_count > 0) {
+                        setTimeout(() => {
+                            alert(`✓ File uploaded successfully!\n\n${data.new_records_count} new records detected.\nPlease review and confirm them in the pending section.`);
+                        }, 500);
+                    }
+                } else {
+                    uploadStatus.innerHTML = `<span style="color: #e74c3c;">✗ ${data.error || 'Upload failed'}</span>`;
+                }
+            } catch (error) {
+                console.error('Error uploading file:', error);
+                uploadStatus.innerHTML = '<span style="color: #e74c3c;">✗ Upload failed. Please try again.</span>';
+            } finally {
+                // Reset button state
+                uploadBtn.disabled = false;
+                uploadBtn.style.opacity = '1';
+                
+                // Clear status after 5 seconds
+                setTimeout(() => {
+                    uploadStatus.innerHTML = '';
+                }, 5000);
             }
         }
 
