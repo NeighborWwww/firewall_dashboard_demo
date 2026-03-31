@@ -38,3 +38,7 @@ Thumbs.db
 .firewall_state.json
 .pending_records.json
 *.log
+
+# Docker
+.docker/
+*.dockerfile
